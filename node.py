@@ -117,6 +117,16 @@ def broadcast(path, payload):
         q.put((path, payload))
 
 
+def init_snapshot(snap_id):
+    """Record local balance and start recording incoming channels for `snap_id` (caller holds `lock`)."""
+    snapshots[snap_id] = {
+        "balance": balance,
+        "in_flight": {p: [] for p in PEER_IDS},
+        "recording": {p: True for p in PEER_IDS},
+        "done": len(PEER_IDS) == 0,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -214,10 +224,14 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body()
             to_node = data["to"]
             amount = data["amount"]
+            if to_node == NODE_ID:
+                return self.reply(200, {"ok": True})
+            target_peer = next((p for p in PEERS if p.split(":")[0] == to_node), None)
+            if not target_peer:
+                return self.reply(400, {"error": f"unknown peer {to_node}"})
+            # Enqueue under lock so a concurrent snapshot cannot observe the debit and send its marker first.
             with lock:
                 balance -= amount
-            target_peer = next((p for p in PEERS if p.split(":")[0] == to_node), None)
-            if target_peer:
                 peer_queues[target_peer].put(("/internal/transfer", {"from": NODE_ID, "amount": amount}))
             return self.reply(200, {"ok": True})
 
@@ -234,34 +248,22 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/snapshot":
             snap_id = f"{NODE_ID}-{uuid.uuid4().hex[:8]}"
+            # Broadcast markers under lock to preserve FIFO ordering relative to queued transfers.
             with lock:
-                snapshots[snap_id] = {
-                    "balance": balance,
-                    "in_flight": {p: [] for p in PEER_IDS},
-                    "recording": {p: True for p in PEER_IDS},
-                    "done": len(PEER_IDS) == 0,
-                }
-            broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
+                init_snapshot(snap_id)
+                broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
             return self.reply(200, {"id": snap_id})
 
         if self.path == "/internal/marker":
             data = self.body()
             snap_id = data["id"]
             sender = data["from"]
-            should_broadcast = False
             with lock:
                 if snap_id not in snapshots:
-                    snapshots[snap_id] = {
-                        "balance": balance,
-                        "in_flight": {p: [] for p in PEER_IDS},
-                        "recording": {p: True for p in PEER_IDS},
-                        "done": False,
-                    }
-                    should_broadcast = True
+                    init_snapshot(snap_id)
+                    broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
                 snapshots[snap_id]["recording"][sender] = False
                 snapshots[snap_id]["done"] = not any(snapshots[snap_id]["recording"].values())
-            if should_broadcast:
-                broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
             return self.reply(200, {"ok": True})
 
         self.reply(404, {"error": "not implemented"})
