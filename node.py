@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]  # e.g. "node-a"
@@ -21,6 +22,10 @@ pending = []
 
 kv_store = {}
 kv_counter = {}
+
+PEER_IDS = [p.split(":")[0] for p in PEERS]
+balance = 1000
+snapshots = {}
 
 peer_queues = {peer: queue.Queue() for peer in PEERS}
 
@@ -112,6 +117,16 @@ def broadcast(path, payload):
         q.put((path, payload))
 
 
+def init_snapshot(snap_id):
+    """Record local balance and start recording incoming channels for `snap_id` (caller holds `lock`)."""
+    snapshots[snap_id] = {
+        "balance": balance,
+        "in_flight": {p: [] for p in PEER_IDS},
+        "recording": {p: True for p in PEER_IDS},
+        "done": len(PEER_IDS) == 0,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -136,6 +151,20 @@ class Handler(BaseHTTPRequestHandler):
             key = self.path[4:]
             with lock:
                 return self.reply(200, {"versions": list(kv_store.get(key, []))})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            snap_id = self.path[10:]
+            with lock:
+                snap = snapshots.get(snap_id)
+                if snap is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+                return self.reply(200, {
+                    "done": snap["done"],
+                    "balance": snap["balance"],
+                    "in_flight": {k: list(v) for k, v in snap["in_flight"].items()},
+                })
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -188,6 +217,53 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             with lock:
                 merge_kv_version(payload["key"], payload["version"])
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/transfer":
+            global balance
+            data = self.body()
+            to_node = data["to"]
+            amount = data["amount"]
+            if to_node == NODE_ID:
+                return self.reply(200, {"ok": True})
+            target_peer = next((p for p in PEERS if p.split(":")[0] == to_node), None)
+            if not target_peer:
+                return self.reply(400, {"error": f"unknown peer {to_node}"})
+            # Enqueue under lock so a concurrent snapshot cannot observe the debit and send its marker first.
+            with lock:
+                balance -= amount
+                peer_queues[target_peer].put(("/internal/transfer", {"from": NODE_ID, "amount": amount}))
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/internal/transfer":
+            data = self.body()
+            sender = data["from"]
+            amount = data["amount"]
+            with lock:
+                balance += amount
+                for snap in snapshots.values():
+                    if snap["recording"].get(sender, False):
+                        snap["in_flight"][sender].append(amount)
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            snap_id = f"{NODE_ID}-{uuid.uuid4().hex[:8]}"
+            # Broadcast markers under lock to preserve FIFO ordering relative to queued transfers.
+            with lock:
+                init_snapshot(snap_id)
+                broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
+            return self.reply(200, {"id": snap_id})
+
+        if self.path == "/internal/marker":
+            data = self.body()
+            snap_id = data["id"]
+            sender = data["from"]
+            with lock:
+                if snap_id not in snapshots:
+                    init_snapshot(snap_id)
+                    broadcast("/internal/marker", {"id": snap_id, "from": NODE_ID})
+                snapshots[snap_id]["recording"][sender] = False
+                snapshots[snap_id]["done"] = not any(snapshots[snap_id]["recording"].values())
             return self.reply(200, {"ok": True})
 
         self.reply(404, {"error": "not implemented"})
